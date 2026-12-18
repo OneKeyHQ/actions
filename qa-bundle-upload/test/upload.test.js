@@ -1,7 +1,19 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const crypto = require('crypto');
+const fs = require('fs');
 const http = require('http');
-const { uploadWithRetry, isRetryableError, getRetryDelayMs, ServerResponseError } = require('../src/index.js');
+const os = require('os');
+const path = require('path');
+const { spawn } = require('child_process');
+const {
+  uploadWithRetry,
+  validateUploadResponse,
+  buildFormData,
+  isRetryableError,
+  getRetryDelayMs,
+  ServerResponseError,
+} = require('../src/index.js');
 
 const OK_BODY = { code: 0, message: 'success', data: { bundleVersion: 42, downloadUrl: 'https://example.com/ios.zip' } };
 
@@ -174,6 +186,286 @@ describe('getRetryDelayMs', () => {
       assert.ok(fourth >= 8000 && fourth <= 16000, `attempt 4: ${fourth}`);
       const late = getRetryDelayMs(10);
       assert.ok(late >= 15000 && late <= 30000, `attempt 10: ${late}`);
+    }
+  });
+});
+
+describe('buildFormData', () => {
+  it('appends bundleType and isDiff when provided and rejects invalid values', () => {
+    const form = buildFormData(Buffer.from([0x50, 0x4b, 0x03, 0x04]), 'ios-diff-bundle.zip', {
+      appVersion: '6.9.0',
+      platform: 'ios',
+      bundleType: 'diff',
+      isDiff: true,
+    });
+    const raw = form.getBuffer().toString('utf8');
+    assert.match(raw, /name="bundleType"\r\n\r\ndiff\r\n/);
+    assert.match(raw, /name="isDiff"\r\n\r\ntrue\r\n/);
+
+    assert.throws(
+      () =>
+        buildFormData(Buffer.from([0x50, 0x4b, 0x03, 0x04]), 'ios-bundle.zip', {
+          appVersion: '6.9.0',
+          platform: 'ios',
+          bundleType: 'patch',
+        }),
+      /invalid bundleType/i
+    );
+  });
+});
+
+describe('validateUploadResponse', () => {
+  const hash = 'c'.repeat(64);
+
+  it('validates full bundle responses and rejects mismatched or diff-flagged payloads', () => {
+    const ok = validateUploadResponse({
+      responseBody: {
+        code: 0,
+        data: {
+          bundleVersion: 12,
+          platform: 'ios',
+          downloadUrl: 'https://cdn.example.com/ios.zip?token=secret-sig',
+          sha256: hash,
+          fileSize: 128,
+        },
+      },
+      meta: { platform: 'ios', bundleType: 'full', isDiff: false },
+      computedHash: hash,
+      fileSize: 128,
+    });
+    assert.equal(ok.bundleType, 'full');
+    assert.equal(ok.isDiff, false);
+    assert.equal(ok.downloadUrl, 'https://cdn.example.com/ios.zip?token=secret-sig');
+
+    // Missing downloadUrl redacts any diffDownloadUrl and fails
+    assert.throws(
+      () =>
+        validateUploadResponse({
+          responseBody: {
+            code: 0,
+            data: { bundleVersion: 12, platform: 'ios', diffDownloadUrl: 'https://cdn.example.com/ios-diff.zip?sig=secret' },
+          },
+          meta: { platform: 'ios', bundleType: 'full', isDiff: false },
+          computedHash: hash,
+          fileSize: 128,
+        }),
+      (err) => /missing downloadUrl/i.test(err.message) && !err.message.includes('sig=secret')
+    );
+
+    // Digest mismatch rejected
+    assert.throws(
+      () =>
+        validateUploadResponse({
+          responseBody: {
+            code: 0,
+            data: { bundleVersion: 12, platform: 'ios', downloadUrl: 'https://cdn.example.com/ios.zip', sha256: 'd'.repeat(64) },
+          },
+          meta: { platform: 'ios', bundleType: 'full', isDiff: false },
+          computedHash: hash,
+          fileSize: 128,
+        }),
+      /sha256 mismatch/i
+    );
+  });
+
+  it('validates diff bundle responses and rejects full-only or mismatched diff payloads', () => {
+    const ok = validateUploadResponse({
+      responseBody: {
+        code: 0,
+        data: {
+          bundleVersion: 12,
+          platform: 'android',
+          isDiff: true,
+          diffDownloadUrl: 'https://cdn.example.com/android-diff.zip?sig=secret',
+          diffSha256: hash,
+          diffFileSize: 64,
+        },
+      },
+      meta: { platform: 'android', bundleType: 'diff', isDiff: true },
+      computedHash: hash,
+      fileSize: 64,
+    });
+    assert.equal(ok.bundleType, 'diff');
+    assert.equal(ok.isDiff, true);
+    assert.equal(ok.diffDownloadUrl, 'https://cdn.example.com/android-diff.zip?sig=secret');
+    assert.equal(ok.diffSha256, hash);
+    assert.equal(ok.diffFileSize, '64');
+
+    // Full-only server response for a diff upload must fail closed
+    assert.throws(
+      () =>
+        validateUploadResponse({
+          responseBody: {
+            code: 0,
+            data: { bundleVersion: 12, platform: 'android', downloadUrl: 'https://cdn.example.com/android.zip?sig=secret' },
+          },
+          meta: { platform: 'android', bundleType: 'diff', isDiff: true },
+          computedHash: hash,
+          fileSize: 64,
+        }),
+      (err) => /missing isDiff=true/i.test(err.message) && !err.message.includes('sig=secret')
+    );
+
+    // Missing diffDownloadUrl rejected
+    assert.throws(
+      () =>
+        validateUploadResponse({
+          responseBody: {
+            code: 0,
+            data: { bundleVersion: 12, platform: 'android', isDiff: true, diffSha256: hash },
+          },
+          meta: { platform: 'android', bundleType: 'diff', isDiff: true },
+          computedHash: hash,
+          fileSize: 64,
+        }),
+      /missing diffDownloadUrl/i
+    );
+
+    // Mismatched diffSha256 rejected
+    assert.throws(
+      () =>
+        validateUploadResponse({
+          responseBody: {
+            code: 0,
+            data: {
+              bundleVersion: 12,
+              platform: 'android',
+              isDiff: true,
+              diffDownloadUrl: 'https://cdn.example.com/android-diff.zip',
+              diffSha256: 'e'.repeat(64),
+            },
+          },
+          meta: { platform: 'android', bundleType: 'diff', isDiff: true },
+          computedHash: hash,
+          fileSize: 64,
+        }),
+      /sha256 mismatch/i
+    );
+  });
+});
+
+describe('action end-to-end logging and diff/full handling', () => {
+  it('uploads full and diff bundles with distinct metadata and does not print signed download URLs in logs', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-e2e-'));
+    const secret = 'test-hmac-secret';
+    const received = [];
+
+    const server = http.createServer(async (req, res) => {
+      try {
+        const form = await new Request(`http://127.0.0.1${req.url}`, {
+          method: 'POST',
+          headers: req.headers,
+          body: req,
+          duplex: 'half',
+        }).formData();
+        const file = form.get('file');
+        const buf = Buffer.from(await file.arrayBuffer());
+        const sha = crypto.createHash('sha256').update(buf).digest('hex');
+        const expectedSig = crypto
+          .createHmac('sha256', secret)
+          .update(`${req.headers['x-bundle-timestamp']}:${sha}`)
+          .digest('hex');
+        assert.equal(req.headers['x-bundle-signature'], expectedSig);
+
+        const platform = form.get('platform');
+        const bundleType = form.get('bundleType');
+        const isDiff = form.get('isDiff');
+        received.push({ fileName: file.name, platform, bundleType, isDiff });
+
+        res.writeHead(200, { 'content-type': 'application/json' });
+        if (bundleType === 'diff') {
+          res.end(
+            JSON.stringify({
+              code: 0,
+              data: {
+                bundleVersion: 99,
+                platform,
+                isDiff: true,
+                diffDownloadUrl: `https://signed.example.com/${platform}-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF`,
+                diffSha256: sha,
+                diffFileSize: buf.length,
+              },
+            })
+          );
+        } else {
+          res.end(
+            JSON.stringify({
+              code: 0,
+              data: {
+                bundleVersion: 99,
+                platform,
+                downloadUrl: `https://signed.example.com/${platform}.zip?X-Tos-Signature=SECRET_TOKEN_FULL`,
+                sha256: sha,
+                fileSize: buf.length,
+              },
+            })
+          );
+        }
+      } catch (err) {
+        res.writeHead(400, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 400, message: err.message }));
+      }
+    });
+
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const fullBuf = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x11, 0x22]);
+      const diffBuf = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x33, 0x44]);
+      const fullSha = crypto.createHash('sha256').update(fullBuf).digest('hex');
+      const diffSha = crypto.createHash('sha256').update(diffBuf).digest('hex');
+
+      fs.writeFileSync(path.join(tmpDir, 'ios-bundle.zip'), fullBuf);
+      fs.writeFileSync(
+        path.join(tmpDir, 'ios-bundle.zip.info'),
+        JSON.stringify({ appVersion: '6.9.0', appType: 'ios', sha256: fullSha, fileName: 'ios-bundle.zip' })
+      );
+      fs.writeFileSync(path.join(tmpDir, 'ios-diff-bundle.zip'), diffBuf);
+      fs.writeFileSync(
+        path.join(tmpDir, 'ios-diff-bundle.zip.info'),
+        JSON.stringify({ appVersion: '6.9.0', appType: 'ios', sha256: diffSha, fileName: 'ios-diff-bundle.zip' })
+      );
+
+      const outputFile = path.join(tmpDir, 'github-output.txt');
+      fs.writeFileSync(outputFile, '');
+
+      const proc = await new Promise((resolve, reject) => {
+        const child = spawn(process.execPath, [path.join(__dirname, '../src/index.js')], {
+          env: {
+            PATH: process.env.PATH,
+            GITHUB_OUTPUT: outputFile,
+            'INPUT_SERVER-URL': `http://127.0.0.1:${server.address().port}`,
+            'INPUT_UPLOAD-SECRET': secret,
+            'INPUT_BUNDLE-DIR': tmpDir,
+            'INPUT_COMMIT-HASH': 'a'.repeat(40),
+            'INPUT_MAX-RETRIES': '1',
+          },
+        });
+        let stdout = '';
+        let stderr = '';
+        child.stdout.on('data', (chunk) => {
+          stdout += chunk.toString();
+        });
+        child.stderr.on('data', (chunk) => {
+          stderr += chunk.toString();
+        });
+        child.on('error', reject);
+        child.on('close', (status) => resolve({ status, stdout, stderr }));
+      });
+
+      assert.equal(proc.status, 0, `action failed:\n${proc.stdout}\n${proc.stderr}`);
+      assert.equal(received.length, 2);
+      assert.deepEqual(received, [
+        { fileName: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: 'false' },
+        { fileName: 'ios-diff-bundle.zip', platform: 'ios', bundleType: 'diff', isDiff: 'true' },
+      ]);
+      // Signed URLs must not appear in stdout/stderr logs
+      assert.equal(proc.stdout.includes('SECRET_TOKEN_FULL'), false);
+      assert.equal(proc.stdout.includes('SECRET_TOKEN_DIFF'), false);
+      assert.equal(proc.stdout.includes('Download URL:'), false);
+    } finally {
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });

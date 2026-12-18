@@ -17,15 +17,76 @@ const SERVER_UNCAUGHT_ERROR_CODE = 40000;
 // Response headers that let the server side find a failed request in edge logs.
 const TRACE_HEADERS = ['cf-ray', 'x-request-id', 'server'];
 const VALID_PLATFORMS = ['android', 'ios', 'electron'];
+const VALID_BUNDLE_TYPES = ['full', 'diff'];
+const BUNDLE_ZIP_PATTERN = /^(android|ios|electron)(-diff)?-bundle\.zip$/;
+const BUNDLE_INFO_PATTERN = /^(android|ios|electron)(-diff)?-bundle\.(?:zip|json)\.info$/;
 const ZIP_MAGIC = [0x50, 0x4b, 0x03, 0x04];
 const INFO_REQUIRED_FIELDS = ['appVersion', 'appType', 'sha256'];
+
+function parseBundleZipName(zipName) {
+  const match = BUNDLE_ZIP_PATTERN.exec(zipName);
+  if (!match) {
+    throw new Error(
+      `${zipName}: unsupported bundle ZIP filename (expected <platform>-bundle.zip or <platform>-diff-bundle.zip)`
+    );
+  }
+  const platform = match[1];
+  const isDiff = Boolean(match[2]);
+  return {
+    platform,
+    isDiff,
+    bundleType: isDiff ? 'diff' : 'full',
+  };
+}
+
+function parseBundleInfoName(infoName) {
+  const match = BUNDLE_INFO_PATTERN.exec(infoName);
+  if (!match) {
+    throw new Error(
+      `${infoName}: unsupported bundle .info filename (expected <platform>[-diff]-bundle.{zip,json}.info)`
+    );
+  }
+  const platform = match[1];
+  const isDiff = Boolean(match[2]);
+  return {
+    platform,
+    isDiff,
+    bundleType: isDiff ? 'diff' : 'full',
+  };
+}
+
+function parseExplicitBundleType(value, label) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value !== 'string' || !VALID_BUNDLE_TYPES.includes(value)) {
+    throw new Error(`${label}: invalid bundleType "${String(value)}" (expected: ${VALID_BUNDLE_TYPES.join(', ')})`);
+  }
+  return value;
+}
+
+function parseExplicitIsDiff(value, label) {
+  if (value === undefined) {
+    return undefined;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  if (value === 'true') {
+    return true;
+  }
+  if (value === 'false') {
+    return false;
+  }
+  throw new Error(`${label}: invalid isDiff "${String(value)}" (expected boolean or "true"/"false")`);
+}
 
 function scanBundleDir(dirPath) {
   if (!fs.existsSync(dirPath) || !fs.statSync(dirPath).isDirectory()) {
     throw new Error(`bundle-dir not found or not a directory: ${dirPath}`);
   }
 
-  const entries = fs.readdirSync(dirPath);
+  const entries = fs.readdirSync(dirPath).sort();
   const zipFiles = entries.filter((f) => f.endsWith('-bundle.zip'));
 
   if (zipFiles.length === 0) {
@@ -33,6 +94,7 @@ function scanBundleDir(dirPath) {
   }
 
   return zipFiles.map((zipName) => {
+    const descriptor = parseBundleZipName(zipName);
     const baseName = zipName.replace(/-bundle\.zip$/, '');
     const candidates = [`${baseName}-bundle.zip.info`, `${baseName}-bundle.json.info`];
     const infoName = candidates.find((c) => entries.includes(c));
@@ -44,42 +106,105 @@ function scanBundleDir(dirPath) {
     return {
       zipPath: path.join(dirPath, zipName),
       infoPath: path.join(dirPath, infoName),
+      platform: descriptor.platform,
+      bundleType: descriptor.bundleType,
+      isDiff: descriptor.isDiff,
     };
   });
 }
 
-function parseInfoFile(infoPath) {
+function parseInfoFile(infoPath, expectedBundle) {
+  const infoName = path.basename(infoPath);
   let raw;
   let content;
   try {
     content = fs.readFileSync(infoPath, 'utf8');
   } catch (e) {
-    throw new Error(`${path.basename(infoPath)}: cannot read file — ${e.message}`);
+    throw new Error(`${infoName}: cannot read file — ${e.message}`);
   }
   try {
     raw = JSON.parse(content);
   } catch (e) {
-    throw new Error(`${path.basename(infoPath)}: invalid JSON — ${e.message}`);
+    throw new Error(`${infoName}: invalid JSON — ${e.message}`);
   }
 
   for (const field of INFO_REQUIRED_FIELDS) {
     if (!raw[field]) {
-      throw new Error(`${path.basename(infoPath)}: missing required field "${field}"`);
+      throw new Error(`${infoName}: missing required field "${field}"`);
     }
   }
 
   if (!/^[0-9a-f]{64}$/i.test(raw.sha256)) {
-    throw new Error(`${path.basename(infoPath)}: invalid sha256 format`);
+    throw new Error(`${infoName}: invalid sha256 format`);
   }
 
   if (!/^\d+\.\d+\.\d+$/.test(raw.appVersion)) {
-    throw new Error(`${path.basename(infoPath)}: invalid appVersion format "${raw.appVersion}" (expected x.y.z)`);
+    throw new Error(`${infoName}: invalid appVersion format "${raw.appVersion}" (expected x.y.z)`);
   }
 
   if (!VALID_PLATFORMS.includes(raw.appType)) {
+    throw new Error(`${infoName}: invalid appType "${raw.appType}" (expected: ${VALID_PLATFORMS.join(', ')})`);
+  }
+
+  const inferredFromInfo = parseBundleInfoName(infoName);
+  if (inferredFromInfo.platform !== raw.appType) {
     throw new Error(
-      `${path.basename(infoPath)}: invalid appType "${raw.appType}" (expected: ${VALID_PLATFORMS.join(', ')})`
+      `${infoName}: appType "${raw.appType}" does not match filename platform "${inferredFromInfo.platform}"`
     );
+  }
+
+  let resolvedBundleType = inferredFromInfo.bundleType;
+  let resolvedIsDiff = inferredFromInfo.isDiff;
+
+  const explicitBundleType = parseExplicitBundleType(raw.bundleType, infoName);
+  const explicitIsDiff = parseExplicitIsDiff(raw.isDiff, infoName);
+
+  if (explicitBundleType !== undefined && explicitIsDiff !== undefined) {
+    if ((explicitBundleType === 'diff') !== explicitIsDiff) {
+      throw new Error(`${infoName}: conflicting bundleType "${explicitBundleType}" and isDiff "${raw.isDiff}"`);
+    }
+  }
+
+  if (explicitBundleType !== undefined && explicitBundleType !== resolvedBundleType) {
+    throw new Error(
+      `${infoName}: bundleType "${explicitBundleType}" conflicts with filename type "${resolvedBundleType}"`
+    );
+  }
+  if (explicitIsDiff !== undefined && explicitIsDiff !== resolvedIsDiff) {
+    throw new Error(`${infoName}: isDiff "${raw.isDiff}" conflicts with filename type "${resolvedBundleType}"`);
+  }
+
+  if (raw.fileName !== undefined) {
+    if (typeof raw.fileName !== 'string' || !raw.fileName) {
+      throw new Error(`${infoName}: invalid fileName "${String(raw.fileName)}"`);
+    }
+    const inferredFromFileName = parseBundleZipName(raw.fileName);
+    if (inferredFromFileName.platform !== raw.appType) {
+      throw new Error(`${infoName}: fileName "${raw.fileName}" does not match appType "${raw.appType}"`);
+    }
+    if (inferredFromFileName.bundleType !== resolvedBundleType) {
+      throw new Error(
+        `${infoName}: fileName "${raw.fileName}" (${inferredFromFileName.bundleType}) conflicts with expected "${resolvedBundleType}"`
+      );
+    }
+  }
+
+  if (expectedBundle) {
+    if (expectedBundle.platform && expectedBundle.platform !== raw.appType) {
+      throw new Error(
+        `${infoName}: appType "${raw.appType}" does not match scanned bundle platform "${expectedBundle.platform}"`
+      );
+    }
+    if (expectedBundle.bundleType && expectedBundle.bundleType !== resolvedBundleType) {
+      throw new Error(
+        `${infoName}: bundleType "${resolvedBundleType}" does not match scanned bundle type "${expectedBundle.bundleType}"`
+      );
+    }
+    if (expectedBundle.zipPath && raw.fileName && raw.fileName !== path.basename(expectedBundle.zipPath)) {
+      throw new Error(
+        `${infoName}: fileName "${raw.fileName}" does not match ZIP "${path.basename(expectedBundle.zipPath)}"`
+      );
+    }
   }
 
   return {
@@ -90,6 +215,8 @@ function parseInfoFile(infoPath) {
     size: raw.size,
     buildNumber: raw.buildNumber || '',
     bundleVersion: raw.bundleVersion || '',
+    bundleType: resolvedBundleType,
+    isDiff: resolvedIsDiff,
   };
 }
 
@@ -116,6 +243,14 @@ function buildFormData(fileBuffer, fileName, fields) {
   });
   form.append('appVersion', fields.appVersion);
   form.append('platform', fields.platform);
+  if (fields.bundleType !== undefined) {
+    const bundleType = parseExplicitBundleType(fields.bundleType, fileName);
+    form.append('bundleType', bundleType);
+  }
+  if (fields.isDiff !== undefined) {
+    const isDiff = parseExplicitIsDiff(fields.isDiff, fileName);
+    form.append('isDiff', String(isDiff));
+  }
   if (fields.commitHash) {
     form.append('commitHash', fields.commitHash);
   }
@@ -132,6 +267,101 @@ function buildFormData(fileBuffer, fileName, fields) {
     form.append('bundleVersion', fields.bundleVersion);
   }
   return form;
+}
+
+function sanitizeResponseForError(responseBody) {
+  if (!responseBody || typeof responseBody !== 'object') {
+    return JSON.stringify(responseBody);
+  }
+  const clone = { ...responseBody };
+  if (clone.data && typeof clone.data === 'object') {
+    clone.data = { ...clone.data };
+    if (typeof clone.data.downloadUrl === 'string') {
+      clone.data.downloadUrl = '[redacted-url]';
+    }
+    if (typeof clone.data.diffDownloadUrl === 'string') {
+      clone.data.diffDownloadUrl = '[redacted-url]';
+    }
+  }
+  return JSON.stringify(clone);
+}
+
+function validateUploadResponse({ responseBody, meta, computedHash, fileSize }) {
+  const result = responseBody?.data;
+  if (!result || typeof result !== 'object' || !result.bundleVersion) {
+    throw new Error(`Server response missing required fields: ${sanitizeResponseForError(responseBody)}`);
+  }
+
+  if (result.platform !== undefined && result.platform !== meta.platform) {
+    throw new Error(
+      `Server response platform mismatch: expected "${meta.platform}", got "${String(result.platform)}"`
+    );
+  }
+
+  const normalizedHash = computedHash.toLowerCase();
+
+  if (meta.bundleType === 'diff') {
+    if (result.isDiff !== true) {
+      throw new Error(
+        `Diff upload response missing isDiff=true (server may have treated diff as full): ${sanitizeResponseForError(responseBody)}`
+      );
+    }
+    if (typeof result.diffDownloadUrl !== 'string' || !result.diffDownloadUrl) {
+      throw new Error(`Diff upload response missing diffDownloadUrl: ${sanitizeResponseForError(responseBody)}`);
+    }
+    if (typeof result.diffSha256 !== 'string' || !result.diffSha256) {
+      throw new Error(`Diff upload response missing diffSha256: ${sanitizeResponseForError(responseBody)}`);
+    }
+    if (result.diffSha256.toLowerCase() !== normalizedHash) {
+      throw new Error(
+        `Diff upload response sha256 mismatch: expected ${normalizedHash}, got ${result.diffSha256}`
+      );
+    }
+    if (result.diffFileSize !== undefined && Number(result.diffFileSize) !== fileSize) {
+      throw new Error(
+        `Diff upload response fileSize mismatch: expected ${fileSize}, got ${String(result.diffFileSize)}`
+      );
+    }
+
+    return {
+      platform: meta.platform,
+      bundleType: 'diff',
+      isDiff: true,
+      bundleVersion: String(result.bundleVersion),
+      diffDownloadUrl: result.diffDownloadUrl,
+      diffSha256: result.diffSha256,
+      diffFileSize: String(result.diffFileSize ?? fileSize),
+    };
+  }
+
+  if (meta.bundleType === 'full') {
+    if (result.isDiff === true) {
+      throw new Error(
+        `Full upload response unexpectedly marked isDiff=true: ${sanitizeResponseForError(responseBody)}`
+      );
+    }
+    if (typeof result.downloadUrl !== 'string' || !result.downloadUrl) {
+      throw new Error(`Full upload response missing downloadUrl: ${sanitizeResponseForError(responseBody)}`);
+    }
+    if (result.sha256 !== undefined && String(result.sha256).toLowerCase() !== normalizedHash) {
+      throw new Error(`Full upload response sha256 mismatch: expected ${normalizedHash}, got ${String(result.sha256)}`);
+    }
+    if (result.fileSize !== undefined && Number(result.fileSize) !== fileSize) {
+      throw new Error(`Full upload response fileSize mismatch: expected ${fileSize}, got ${String(result.fileSize)}`);
+    }
+
+    return {
+      platform: meta.platform,
+      bundleType: 'full',
+      isDiff: false,
+      bundleVersion: String(result.bundleVersion),
+      downloadUrl: result.downloadUrl,
+      sha256: result.sha256 || normalizedHash,
+      fileSize: String(result.fileSize ?? fileSize),
+    };
+  }
+
+  throw new Error(`Unsupported bundleType "${String(meta.bundleType)}"`);
 }
 
 class ServerResponseError extends Error {
@@ -263,20 +493,22 @@ async function run() {
     for (const bundle of bundles) {
       let meta;
       try {
-        meta = parseInfoFile(bundle.infoPath);
+        meta = parseInfoFile(bundle.infoPath, bundle);
       } catch (error) {
         hasFailure = true;
         core.error(`[${path.basename(bundle.infoPath)}] ${error.message}`);
         continue;
       }
-      const label = meta.platform;
+      const label = `${meta.platform}:${meta.bundleType}`;
 
       try {
         const fileBuffer = fs.readFileSync(bundle.zipPath);
         validateZipMagic(fileBuffer, label);
 
         const fileSizeMB = (fileBuffer.length / (1024 * 1024)).toFixed(2);
-        core.info(`[${label}] Uploading ${path.basename(bundle.zipPath)} (${fileSizeMB} MB, v${meta.appVersion})...`);
+        core.info(
+          `[${label}] Uploading ${path.basename(bundle.zipPath)} (${meta.bundleType}, ${fileSizeMB} MB, v${meta.appVersion})...`
+        );
 
         const computedHash = crypto.createHash('sha256').update(fileBuffer).digest('hex');
         if (computedHash !== meta.sha256.toLowerCase()) {
@@ -291,6 +523,8 @@ async function run() {
           fields: {
             appVersion: meta.appVersion,
             platform: meta.platform,
+            bundleType: meta.bundleType,
+            isDiff: meta.isDiff,
             commitHash,
             branch,
             prTitle,
@@ -303,22 +537,17 @@ async function run() {
           label,
         });
 
-        const result = responseBody.data;
-        if (!result || !result.bundleVersion || !result.downloadUrl) {
-          throw new Error(`Server response missing required fields: ${JSON.stringify(responseBody)}`);
-        }
-
-        const entry = {
-          platform: meta.platform,
-          bundleVersion: String(result.bundleVersion),
-          downloadUrl: result.downloadUrl,
-          sha256: result.sha256 || computedHash,
-          fileSize: String(result.fileSize || fileBuffer.length),
-        };
+        const entry = validateUploadResponse({
+          responseBody,
+          meta,
+          computedHash,
+          fileSize: fileBuffer.length,
+        });
         results.push(entry);
 
-        core.info(`[${label}] Upload successful! Bundle version: ${entry.bundleVersion}`);
-        core.info(`[${label}] Download URL: ${entry.downloadUrl}`);
+        core.info(
+          `[${label}] Upload successful! Bundle type: ${entry.bundleType}, bundle version: ${entry.bundleVersion}, size: ${entry.isDiff ? entry.diffFileSize : entry.fileSize} bytes`
+        );
       } catch (error) {
         hasFailure = true;
         core.error(`[${label}] Upload failed: ${error.message}`);
@@ -340,11 +569,15 @@ async function run() {
 module.exports = {
   scanBundleDir,
   parseInfoFile,
+  parseBundleZipName,
   validateZipMagic,
+  buildFormData,
+  validateUploadResponse,
   uploadWithRetry,
   isRetryableError,
   getRetryDelayMs,
   ServerResponseError,
+  run,
 };
 
 if (require.main === module) {

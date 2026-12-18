@@ -1,5 +1,6 @@
 const { describe, it } = require('node:test');
 const assert = require('node:assert/strict');
+const os = require('os');
 const path = require('path');
 const fs = require('fs');
 const { scanBundleDir, parseInfoFile, validateZipMagic } = require('../src/index.js');
@@ -69,6 +70,59 @@ describe('scanBundleDir', () => {
     const emptyDir = path.join(__dirname, 'fixtures');
     assert.throws(() => scanBundleDir(emptyDir), /no bundle/i);
   });
+
+  it('distinguishes full and diff bundles across ios, android, and electron', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-scan-diff-'));
+    try {
+      const dummyZip = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00]);
+      const sha = 'a'.repeat(64);
+      for (const platform of ['ios', 'android', 'electron']) {
+        const ext = platform === 'electron' ? '.json.info' : '.zip.info';
+        for (const isDiff of [false, true]) {
+          const base = `${platform}${isDiff ? '-diff' : ''}-bundle`;
+          fs.writeFileSync(path.join(tmpDir, `${base}.zip`), dummyZip);
+          fs.writeFileSync(
+            path.join(tmpDir, `${base}${ext}`),
+            JSON.stringify({ appVersion: '6.9.0', appType: platform, sha256: sha, fileName: `${base}.zip` })
+          );
+        }
+        // Diff manifest sidecar must be ignored by scanBundleDir
+        fs.writeFileSync(path.join(tmpDir, `${platform}.diff-manifest.json.info`), '{}');
+      }
+
+      const bundles = scanBundleDir(tmpDir);
+      assert.equal(bundles.length, 6);
+      assert.deepEqual(
+        bundles.map((b) => ({
+          zip: path.basename(b.zipPath),
+          platform: b.platform,
+          bundleType: b.bundleType,
+          isDiff: b.isDiff,
+        })),
+        [
+          { zip: 'android-bundle.zip', platform: 'android', bundleType: 'full', isDiff: false },
+          { zip: 'android-diff-bundle.zip', platform: 'android', bundleType: 'diff', isDiff: true },
+          { zip: 'electron-bundle.zip', platform: 'electron', bundleType: 'full', isDiff: false },
+          { zip: 'electron-diff-bundle.zip', platform: 'electron', bundleType: 'diff', isDiff: true },
+          { zip: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: false },
+          { zip: 'ios-diff-bundle.zip', platform: 'ios', bundleType: 'diff', isDiff: true },
+        ]
+      );
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects unknown bundle ZIP naming instead of defaulting to full', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-scan-unknown-'));
+    try {
+      fs.writeFileSync(path.join(tmpDir, 'android-patch-bundle.zip'), Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+      fs.writeFileSync(path.join(tmpDir, 'android-patch-bundle.zip.info'), '{}');
+      assert.throws(() => scanBundleDir(tmpDir), /unsupported bundle ZIP filename/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('parseInfoFile', () => {
@@ -80,6 +134,8 @@ describe('parseInfoFile', () => {
     const meta = parseInfoFile(infoPath);
     assert.equal(meta.appVersion, '6.1.0');
     assert.equal(meta.platform, 'android');
+    assert.equal(meta.bundleType, 'full');
+    assert.equal(meta.isDiff, false);
     assert.ok(meta.sha256);
   });
 
@@ -87,6 +143,7 @@ describe('parseInfoFile', () => {
     const infoPath = path.join(nativeDir, 'ios-bundle.zip.info');
     const meta = parseInfoFile(infoPath);
     assert.equal(meta.platform, 'ios');
+    assert.equal(meta.bundleType, 'full');
   });
 
   it('handles electron .json.info format', () => {
@@ -94,6 +151,46 @@ describe('parseInfoFile', () => {
     const meta = parseInfoFile(infoPath);
     assert.equal(meta.platform, 'electron');
     assert.equal(meta.appVersion, '6.1.0');
+    assert.equal(meta.bundleType, 'full');
+  });
+
+  it('parses diff .info files and enforces consistency', () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-parse-diff-'));
+    try {
+      const sha = 'b'.repeat(64);
+      const diffInfoPath = path.join(tmpDir, 'ios-diff-bundle.zip.info');
+      fs.writeFileSync(
+        diffInfoPath,
+        JSON.stringify({ appVersion: '6.9.0', appType: 'ios', sha256: sha, fileName: 'ios-diff-bundle.zip' })
+      );
+      const meta = parseInfoFile(diffInfoPath);
+      assert.equal(meta.platform, 'ios');
+      assert.equal(meta.bundleType, 'diff');
+      assert.equal(meta.isDiff, true);
+
+      // Unknown explicit bundleType rejected
+      const badTypePath = path.join(tmpDir, 'android-bundle.zip.info');
+      fs.writeFileSync(
+        badTypePath,
+        JSON.stringify({ appVersion: '6.9.0', appType: 'android', sha256: sha, bundleType: 'patch' })
+      );
+      assert.throws(() => parseInfoFile(badTypePath), /invalid bundleType/i);
+
+      // Conflicting fileName rejected
+      const conflictPath = path.join(tmpDir, 'electron-diff-bundle.json.info');
+      fs.writeFileSync(
+        conflictPath,
+        JSON.stringify({
+          appVersion: '6.9.0',
+          appType: 'electron',
+          sha256: sha,
+          fileName: 'electron-bundle.zip',
+        })
+      );
+      assert.throws(() => parseInfoFile(conflictPath), /conflicts with expected "diff"/i);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 
