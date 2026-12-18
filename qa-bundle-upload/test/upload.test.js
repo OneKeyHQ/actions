@@ -390,10 +390,11 @@ describe('action end-to-end logging and diff/full handling', () => {
     return { fileName, sha, size: buf.length };
   }
 
-  async function runActionWithMockServer(setupFiles, { failDiff = false } = {}) {
+  async function runActionWithMockServer(setupFiles, { failDiff = false, entry = 'src/index.js' } = {}) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-e2e-'));
     const secret = 'test-hmac-secret';
     const received = [];
+    const userAgents = [];
 
     const server = http.createServer(async (req, res) => {
       try {
@@ -415,6 +416,7 @@ describe('action end-to-end logging and diff/full handling', () => {
         const platform = form.get('platform');
         const bundleType = form.get('bundleType');
         const isDiff = form.get('isDiff');
+        userAgents.push(req.headers['user-agent']);
         received.push({ fileName: file.name, platform, bundleType, isDiff });
 
         if (failDiff && bundleType === 'diff') {
@@ -465,7 +467,7 @@ describe('action end-to-end logging and diff/full handling', () => {
       fs.writeFileSync(outputFile, '');
 
       const proc = await new Promise((resolve, reject) => {
-        const child = spawn(process.execPath, [path.join(__dirname, '../src/index.js')], {
+        const child = spawn(process.execPath, [path.join(__dirname, '..', entry)], {
           env: {
             PATH: process.env.PATH,
             GITHUB_OUTPUT: outputFile,
@@ -491,6 +493,7 @@ describe('action end-to-end logging and diff/full handling', () => {
       return {
         ...proc,
         received,
+        userAgents,
         warnings: extractWarnings(proc.stdout),
         results: parseResultsOutput(outputFile),
         fixtures,
@@ -501,6 +504,23 @@ describe('action end-to-end logging and diff/full handling', () => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   }
+
+  it('ships the installed Axios version and uploads both bundle types via the action entry point', async () => {
+    const run = await runActionWithMockServer((tmpDir) => ({
+      full: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x01]),
+      diff: writeBundleFixture(tmpDir, 'ios', true, [0x50, 0x4b, 0x03, 0x04, 0x02]),
+    }), { entry: 'dist/index.js' });
+
+    assert.equal(run.status, 0, `dist action failed:\n${run.stdout}\n${run.stderr}`);
+    const agent = `axios/${require('axios/package.json').version}`;
+    assert.deepEqual(run.userAgents, [agent, agent]);
+    assert.deepEqual(run.warnings, []);
+    assert.deepEqual(run.received.map((r) => r.bundleType), ['full', 'diff']);
+    assert.equal(run.results.length, 2);
+    assert.equal(run.results[0].sha256, run.fixtures.full.sha);
+    assert.equal(run.results[1].diffSha256, run.fixtures.diff.sha);
+    assert.equal(run.stdout.includes('SECRET_TOKEN_'), false);
+  });
 
   it('full-only: emits one warning per built platform without diff, skips unbuilt platforms, preserves legacy full output, and exits 0', async () => {
     const run = await runActionWithMockServer((tmpDir) => ({

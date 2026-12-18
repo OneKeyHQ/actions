@@ -2,6 +2,18 @@
 
 Scan a directory for `*-bundle.zip` + `.info` metadata files, then upload each bundle to the Utility server via HMAC-signed multipart POST.
 
+## Rollout order
+
+Deploy the upload server before adding any `*-diff-bundle.zip` to a workflow.
+Verify on a test commit that the server honors `bundleType` and `isDiff`, stores
+the two ZIPs under different object keys, and retains both sets of hashes and
+URLs after upload. Check that the full URL still serves the original full ZIP.
+
+An older server may ignore the new fields and overwrite the full ZIP before
+the action can reject its response. Until each destination is verified, keep
+its upload directory full-only. Missing diffs produce warnings and do not
+block full uploads.
+
 ## Quick Start
 
 ```yaml
