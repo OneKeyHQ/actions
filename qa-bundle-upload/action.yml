@@ -26,10 +26,10 @@ inputs:
   max-retries:
     description: 'Maximum retry attempts (including first try)'
     required: false
-    default: '3'
+    default: '5'
 outputs:
   results:
-    description: 'JSON array of upload results: [{ platform, bundleVersion, downloadUrl, sha256, fileSize }]'
+    description: 'JSON array of upload results (full: { platform, bundleVersion, downloadUrl, sha256, fileSize }; diff: { platform, bundleType, isDiff, bundleVersion, diffDownloadUrl, diffSha256, diffFileSize })'
 runs:
   using: 'node20'
   main: 'dist/index.js'
