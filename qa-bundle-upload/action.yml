@@ -29,7 +29,7 @@ inputs:
     default: '5'
 outputs:
   results:
-    description: 'JSON array of upload results (full: downloadUrl/sha256/fileSize; diff: isDiff/diffDownloadUrl/diffSha256/diffFileSize)'
+    description: 'JSON array of upload results (full: { platform, bundleVersion, downloadUrl, sha256, fileSize }; diff: { platform, bundleType, isDiff, bundleVersion, diffDownloadUrl, diffSha256, diffFileSize })'
 runs:
   using: 'node20'
   main: 'dist/index.js'

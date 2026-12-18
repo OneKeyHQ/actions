@@ -113,6 +113,21 @@ function scanBundleDir(dirPath) {
   });
 }
 
+function findPlatformsMissingDiff(bundles) {
+  const fullPlatforms = new Set();
+  const diffPlatforms = new Set();
+
+  for (const bundle of bundles) {
+    if (bundle.bundleType === 'full') {
+      fullPlatforms.add(bundle.platform);
+    } else if (bundle.bundleType === 'diff') {
+      diffPlatforms.add(bundle.platform);
+    }
+  }
+
+  return [...fullPlatforms].filter((platform) => !diffPlatforms.has(platform)).sort();
+}
+
 function parseInfoFile(infoPath, expectedBundle) {
   const infoName = path.basename(infoPath);
   let raw;
@@ -352,8 +367,6 @@ function validateUploadResponse({ responseBody, meta, computedHash, fileSize }) 
 
     return {
       platform: meta.platform,
-      bundleType: 'full',
-      isDiff: false,
       bundleVersion: String(result.bundleVersion),
       downloadUrl: result.downloadUrl,
       sha256: result.sha256 || normalizedHash,
@@ -486,6 +499,12 @@ async function run() {
     const bundles = scanBundleDir(bundleDir);
     core.info(`Found ${bundles.length} bundle(s): ${bundles.map((b) => path.basename(b.zipPath)).join(', ')}`);
 
+    for (const platform of findPlatformsMissingDiff(bundles)) {
+      core.warning(
+        `[${platform}] Diff bundle (${platform}-diff-bundle.zip) not found; uploading full bundle only.`
+      );
+    }
+
     const uploadUrl = `${serverUrl}${UPLOAD_PATH}`;
     const results = [];
     let hasFailure = false;
@@ -546,7 +565,7 @@ async function run() {
         results.push(entry);
 
         core.info(
-          `[${label}] Upload successful! Bundle type: ${entry.bundleType}, bundle version: ${entry.bundleVersion}, size: ${entry.isDiff ? entry.diffFileSize : entry.fileSize} bytes`
+          `[${label}] Upload successful! Bundle type: ${meta.bundleType}, bundle version: ${entry.bundleVersion}, size: ${meta.isDiff ? entry.diffFileSize : entry.fileSize} bytes`
         );
       } catch (error) {
         hasFailure = true;
@@ -568,6 +587,7 @@ async function run() {
 
 module.exports = {
   scanBundleDir,
+  findPlatformsMissingDiff,
   parseInfoFile,
   parseBundleZipName,
   validateZipMagic,

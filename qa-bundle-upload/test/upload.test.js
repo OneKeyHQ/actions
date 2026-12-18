@@ -233,9 +233,13 @@ describe('validateUploadResponse', () => {
       computedHash: hash,
       fileSize: 128,
     });
-    assert.equal(ok.bundleType, 'full');
-    assert.equal(ok.isDiff, false);
-    assert.equal(ok.downloadUrl, 'https://cdn.example.com/ios.zip?token=secret-sig');
+    assert.deepEqual(ok, {
+      platform: 'ios',
+      bundleVersion: '12',
+      downloadUrl: 'https://cdn.example.com/ios.zip?token=secret-sig',
+      sha256: hash,
+      fileSize: '128',
+    });
 
     // Missing downloadUrl redacts any diffDownloadUrl and fails
     assert.throws(
@@ -345,7 +349,48 @@ describe('validateUploadResponse', () => {
 });
 
 describe('action end-to-end logging and diff/full handling', () => {
-  it('uploads full and diff bundles with distinct metadata and does not print signed download URLs in logs', async () => {
+  function parseResultsOutput(outputFile) {
+    const content = fs.readFileSync(outputFile, 'utf8');
+    const lines = content.split(/\r?\n/);
+    const headerIndex = lines.findIndex((line) => line.startsWith('results<<'));
+    if (headerIndex !== -1) {
+      const delimiter = lines[headerIndex].slice('results<<'.length);
+      const endIndex = lines.indexOf(delimiter, headerIndex + 1);
+      return JSON.parse(lines.slice(headerIndex + 1, endIndex).join('\n'));
+    }
+    const singleLine = lines.find((line) => line.startsWith('results='));
+    assert.ok(singleLine, `results output not found in GITHUB_OUTPUT:\n${content}`);
+    return JSON.parse(singleLine.slice('results='.length));
+  }
+
+  function extractWarnings(stdout) {
+    return stdout
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith('::warning::'))
+      .map((line) => line.slice('::warning::'.length));
+  }
+
+  function writeBundleFixture(tmpDir, platform, isDiff, bytes, overrides = {}) {
+    const buf = Buffer.from(bytes);
+    const sha = crypto.createHash('sha256').update(buf).digest('hex');
+    const fileName = `${platform}${isDiff ? '-diff' : ''}-bundle.zip`;
+    const infoExt = platform === 'electron' ? '.json.info' : '.zip.info';
+    const infoName = `${platform}${isDiff ? '-diff' : ''}-bundle${infoExt}`;
+    fs.writeFileSync(path.join(tmpDir, fileName), buf);
+    fs.writeFileSync(
+      path.join(tmpDir, infoName),
+      JSON.stringify({
+        appVersion: '6.9.0',
+        appType: platform,
+        sha256: sha,
+        fileName,
+        ...overrides,
+      })
+    );
+    return { fileName, sha, size: buf.length };
+  }
+
+  async function runActionWithMockServer(setupFiles, { failDiff = false } = {}) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-e2e-'));
     const secret = 'test-hmac-secret';
     const received = [];
@@ -372,6 +417,12 @@ describe('action end-to-end logging and diff/full handling', () => {
         const isDiff = form.get('isDiff');
         received.push({ fileName: file.name, platform, bundleType, isDiff });
 
+        if (failDiff && bundleType === 'diff') {
+          res.writeHead(400, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ code: 400, message: 'diff upload rejected' }));
+          return;
+        }
+
         res.writeHead(200, { 'content-type': 'application/json' });
         if (bundleType === 'diff') {
           res.end(
@@ -381,7 +432,7 @@ describe('action end-to-end logging and diff/full handling', () => {
                 bundleVersion: 99,
                 platform,
                 isDiff: true,
-                diffDownloadUrl: `https://signed.example.com/${platform}-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF`,
+                diffDownloadUrl: `https://signed.example.com/${platform}-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF_${platform}`,
                 diffSha256: sha,
                 diffFileSize: buf.length,
               },
@@ -394,7 +445,7 @@ describe('action end-to-end logging and diff/full handling', () => {
               data: {
                 bundleVersion: 99,
                 platform,
-                downloadUrl: `https://signed.example.com/${platform}.zip?X-Tos-Signature=SECRET_TOKEN_FULL`,
+                downloadUrl: `https://signed.example.com/${platform}.zip?X-Tos-Signature=SECRET_TOKEN_FULL_${platform}`,
                 sha256: sha,
                 fileSize: buf.length,
               },
@@ -409,22 +460,7 @@ describe('action end-to-end logging and diff/full handling', () => {
 
     await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
     try {
-      const fullBuf = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x11, 0x22]);
-      const diffBuf = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x33, 0x44]);
-      const fullSha = crypto.createHash('sha256').update(fullBuf).digest('hex');
-      const diffSha = crypto.createHash('sha256').update(diffBuf).digest('hex');
-
-      fs.writeFileSync(path.join(tmpDir, 'ios-bundle.zip'), fullBuf);
-      fs.writeFileSync(
-        path.join(tmpDir, 'ios-bundle.zip.info'),
-        JSON.stringify({ appVersion: '6.9.0', appType: 'ios', sha256: fullSha, fileName: 'ios-bundle.zip' })
-      );
-      fs.writeFileSync(path.join(tmpDir, 'ios-diff-bundle.zip'), diffBuf);
-      fs.writeFileSync(
-        path.join(tmpDir, 'ios-diff-bundle.zip.info'),
-        JSON.stringify({ appVersion: '6.9.0', appType: 'ios', sha256: diffSha, fileName: 'ios-diff-bundle.zip' })
-      );
-
+      const fixtures = setupFiles(tmpDir);
       const outputFile = path.join(tmpDir, 'github-output.txt');
       fs.writeFileSync(outputFile, '');
 
@@ -452,20 +488,173 @@ describe('action end-to-end logging and diff/full handling', () => {
         child.on('close', (status) => resolve({ status, stdout, stderr }));
       });
 
-      assert.equal(proc.status, 0, `action failed:\n${proc.stdout}\n${proc.stderr}`);
-      assert.equal(received.length, 2);
-      assert.deepEqual(received, [
-        { fileName: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: 'false' },
-        { fileName: 'ios-diff-bundle.zip', platform: 'ios', bundleType: 'diff', isDiff: 'true' },
-      ]);
-      // Signed URLs must not appear in stdout/stderr logs
-      assert.equal(proc.stdout.includes('SECRET_TOKEN_FULL'), false);
-      assert.equal(proc.stdout.includes('SECRET_TOKEN_DIFF'), false);
-      assert.equal(proc.stdout.includes('Download URL:'), false);
+      return {
+        ...proc,
+        received,
+        warnings: extractWarnings(proc.stdout),
+        results: parseResultsOutput(outputFile),
+        fixtures,
+      };
     } finally {
       server.closeAllConnections();
       await new Promise((resolve) => server.close(resolve));
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  }
+
+  it('full-only: emits one warning per built platform without diff, skips unbuilt platforms, preserves legacy full output, and exits 0', async () => {
+    const run = await runActionWithMockServer((tmpDir) => ({
+      androidFull: writeBundleFixture(tmpDir, 'android', false, [0x50, 0x4b, 0x03, 0x04, 0x01]),
+      iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x02]),
+    }));
+
+    assert.equal(run.status, 0, `action failed:\n${run.stdout}\n${run.stderr}`);
+    assert.deepEqual(run.warnings, [
+      '[android] Diff bundle (android-diff-bundle.zip) not found; uploading full bundle only.',
+      '[ios] Diff bundle (ios-diff-bundle.zip) not found; uploading full bundle only.',
+    ]);
+    assert.equal(run.warnings.some((w) => w.includes('electron')), false);
+    assert.deepEqual(run.received, [
+      { fileName: 'android-bundle.zip', platform: 'android', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: 'false' },
+    ]);
+    assert.deepEqual(run.results, [
+      {
+        platform: 'android',
+        bundleVersion: '99',
+        downloadUrl: 'https://signed.example.com/android.zip?X-Tos-Signature=SECRET_TOKEN_FULL_android',
+        sha256: run.fixtures.androidFull.sha,
+        fileSize: String(run.fixtures.androidFull.size),
+      },
+      {
+        platform: 'ios',
+        bundleVersion: '99',
+        downloadUrl: 'https://signed.example.com/ios.zip?X-Tos-Signature=SECRET_TOKEN_FULL_ios',
+        sha256: run.fixtures.iosFull.sha,
+        fileSize: String(run.fixtures.iosFull.size),
+      },
+    ]);
+    assert.equal(run.stdout.includes('SECRET_TOKEN_FULL'), false);
+    assert.equal(run.stdout.includes('Download URL:'), false);
+  });
+
+  it('mixed platforms: warns only for built platforms missing diff, never for platforms with diff or unbuilt platforms, and exits 0', async () => {
+    const run = await runActionWithMockServer((tmpDir) => ({
+      androidFull: writeBundleFixture(tmpDir, 'android', false, [0x50, 0x4b, 0x03, 0x04, 0x10]),
+      iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x11]),
+      iosDiff: writeBundleFixture(tmpDir, 'ios', true, [0x50, 0x4b, 0x03, 0x04, 0x12]),
+    }));
+
+    assert.equal(run.status, 0, `action failed:\n${run.stdout}\n${run.stderr}`);
+    assert.deepEqual(run.warnings, [
+      '[android] Diff bundle (android-diff-bundle.zip) not found; uploading full bundle only.',
+    ]);
+    assert.equal(run.warnings.some((w) => w.includes('ios')), false);
+    assert.equal(run.warnings.some((w) => w.includes('electron')), false);
+    assert.deepEqual(run.received, [
+      { fileName: 'android-bundle.zip', platform: 'android', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'ios-diff-bundle.zip', platform: 'ios', bundleType: 'diff', isDiff: 'true' },
+    ]);
+    assert.deepEqual(run.results, [
+      {
+        platform: 'android',
+        bundleVersion: '99',
+        downloadUrl: 'https://signed.example.com/android.zip?X-Tos-Signature=SECRET_TOKEN_FULL_android',
+        sha256: run.fixtures.androidFull.sha,
+        fileSize: String(run.fixtures.androidFull.size),
+      },
+      {
+        platform: 'ios',
+        bundleVersion: '99',
+        downloadUrl: 'https://signed.example.com/ios.zip?X-Tos-Signature=SECRET_TOKEN_FULL_ios',
+        sha256: run.fixtures.iosFull.sha,
+        fileSize: String(run.fixtures.iosFull.size),
+      },
+      {
+        platform: 'ios',
+        bundleType: 'diff',
+        isDiff: true,
+        bundleVersion: '99',
+        diffDownloadUrl: 'https://signed.example.com/ios-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF_ios',
+        diffSha256: run.fixtures.iosDiff.sha,
+        diffFileSize: String(run.fixtures.iosDiff.size),
+      },
+    ]);
+    assert.equal(run.stdout.includes('SECRET_TOKEN_FULL'), false);
+    assert.equal(run.stdout.includes('SECRET_TOKEN_DIFF'), false);
+  });
+
+  it('all platforms have diff: emits zero warnings, uploads all 6 bundles with distinct metadata, and hides signed URLs in logs', async () => {
+    const run = await runActionWithMockServer((tmpDir) => ({
+      androidFull: writeBundleFixture(tmpDir, 'android', false, [0x50, 0x4b, 0x03, 0x04, 0x21]),
+      androidDiff: writeBundleFixture(tmpDir, 'android', true, [0x50, 0x4b, 0x03, 0x04, 0x22]),
+      electronFull: writeBundleFixture(tmpDir, 'electron', false, [0x50, 0x4b, 0x03, 0x04, 0x23]),
+      electronDiff: writeBundleFixture(tmpDir, 'electron', true, [0x50, 0x4b, 0x03, 0x04, 0x24]),
+      iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x25]),
+      iosDiff: writeBundleFixture(tmpDir, 'ios', true, [0x50, 0x4b, 0x03, 0x04, 0x26]),
+    }));
+
+    assert.equal(run.status, 0, `action failed:\n${run.stdout}\n${run.stderr}`);
+    assert.deepEqual(run.warnings, []);
+    assert.equal(run.received.length, 6);
+    assert.deepEqual(run.received, [
+      { fileName: 'android-bundle.zip', platform: 'android', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'android-diff-bundle.zip', platform: 'android', bundleType: 'diff', isDiff: 'true' },
+      { fileName: 'electron-bundle.zip', platform: 'electron', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'electron-diff-bundle.zip', platform: 'electron', bundleType: 'diff', isDiff: 'true' },
+      { fileName: 'ios-bundle.zip', platform: 'ios', bundleType: 'full', isDiff: 'false' },
+      { fileName: 'ios-diff-bundle.zip', platform: 'ios', bundleType: 'diff', isDiff: 'true' },
+    ]);
+    assert.equal(run.results.length, 6);
+    assert.deepEqual(
+      run.results.filter((entry) => !entry.isDiff).map((entry) => Object.keys(entry).sort()),
+      [
+        ['bundleVersion', 'downloadUrl', 'fileSize', 'platform', 'sha256'],
+        ['bundleVersion', 'downloadUrl', 'fileSize', 'platform', 'sha256'],
+        ['bundleVersion', 'downloadUrl', 'fileSize', 'platform', 'sha256'],
+      ]
+    );
+    assert.deepEqual(
+      run.results.filter((entry) => entry.isDiff).map((entry) => entry.platform),
+      ['android', 'electron', 'ios']
+    );
+    assert.equal(run.stdout.includes('SECRET_TOKEN_FULL'), false);
+    assert.equal(run.stdout.includes('SECRET_TOKEN_DIFF'), false);
+    assert.equal(run.stdout.includes('Download URL:'), false);
+  });
+
+  it('does not swallow real diff errors when a diff bundle is corrupted, mismatched, or fails upload', async () => {
+    const corruptRun = await runActionWithMockServer((tmpDir) => ({
+      iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x31]),
+      iosDiff: writeBundleFixture(tmpDir, 'ios', true, Buffer.from('not-a-zip')),
+    }));
+    assert.notEqual(corruptRun.status, 0);
+    assert.deepEqual(corruptRun.warnings, []);
+    assert.equal(corruptRun.results.length, 1);
+    assert.equal(corruptRun.results[0].platform, 'ios');
+    assert.match(corruptRun.stdout, /::error::\[ios:diff\].*not a valid ZIP/);
+
+    const digestMismatchRun = await runActionWithMockServer((tmpDir) => ({
+      iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x32]),
+      iosDiff: writeBundleFixture(tmpDir, 'ios', true, [0x50, 0x4b, 0x03, 0x04, 0x33], {
+        sha256: 'f'.repeat(64),
+      }),
+    }));
+    assert.notEqual(digestMismatchRun.status, 0);
+    assert.deepEqual(digestMismatchRun.warnings, []);
+    assert.match(digestMismatchRun.stdout, /::error::\[ios:diff\].*SHA256 mismatch/);
+
+    const uploadFailRun = await runActionWithMockServer(
+      (tmpDir) => ({
+        iosFull: writeBundleFixture(tmpDir, 'ios', false, [0x50, 0x4b, 0x03, 0x04, 0x34]),
+        iosDiff: writeBundleFixture(tmpDir, 'ios', true, [0x50, 0x4b, 0x03, 0x04, 0x35]),
+      }),
+      { failDiff: true }
+    );
+    assert.notEqual(uploadFailRun.status, 0);
+    assert.deepEqual(uploadFailRun.warnings, []);
+    assert.equal(uploadFailRun.results.length, 1);
+    assert.match(uploadFailRun.stdout, /::error::\[ios:diff\].*Upload failed/);
   });
 });

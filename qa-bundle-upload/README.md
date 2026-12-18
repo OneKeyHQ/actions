@@ -46,32 +46,52 @@ Scan a directory for `*-bundle.zip` + `.info` metadata files, then upload each b
     "downloadUrl": "https://utility.onekey.so/download/android-v42",
     "sha256": "506d55db...",
     "fileSize": "5242880"
+  },
+  {
+    "platform": "android",
+    "bundleType": "diff",
+    "isDiff": true,
+    "bundleVersion": "42",
+    "diffDownloadUrl": "https://utility.onekey.so/download/android-diff-v42",
+    "diffSha256": "91af4201...",
+    "diffFileSize": "512000"
   }
 ]
 ```
 
+> Legacy full-bundle result entries keep the exact `{ platform, bundleVersion, downloadUrl, sha256, fileSize }` schema. Diff-bundle entries include `bundleType: "diff"`, `isDiff: true`, `diffDownloadUrl`, `diffSha256`, and `diffFileSize`. Signed download URLs are omitted from action logs (`core.info`) and redacted from error logs.
 > Even if some bundles fail, the `results` output still contains the successfully uploaded ones.
 
 ## Bundle Directory Structure
 
-The action scans `bundle-dir` for ZIP files matching `*-bundle.zip` and pairs each with a `.info` metadata file.
+The action scans `bundle-dir` for ZIP files matching `<platform>-bundle.zip` (full) and optional `<platform>-diff-bundle.zip` (incremental diff) where `<platform>` is `android`, `ios`, or `electron`, and pairs each with a `.info` metadata file. Unrecognized `*-bundle.zip` names are rejected rather than defaulted to `full`.
 
 ```
 dist/bundles/
-├── android-bundle.zip          ← ZIP file
-├── android-bundle.zip.info     ← metadata (native convention)
+├── android-bundle.zip             ← full ZIP file
+├── android-bundle.zip.info        ← metadata (native convention)
+├── android-diff-bundle.zip        ← optional incremental diff ZIP
+├── android-diff-bundle.zip.info
 ├── ios-bundle.zip
 ├── ios-bundle.zip.info
 ├── electron-bundle.zip
-└── electron-bundle.json.info   ← metadata (electron convention)
+├── electron-bundle.json.info      ← metadata (electron convention)
+├── electron-diff-bundle.zip       ← optional incremental diff ZIP
+└── electron-diff-bundle.json.info
 ```
 
 ### Naming Convention
 
-For a ZIP named `{prefix}-bundle.zip`, the action looks for `.info` files in this priority order:
+For a ZIP named `<platform>-bundle.zip` (`full`) or `<platform>-diff-bundle.zip` (`diff`), the action looks for `.info` files in this priority order:
 
 1. `{prefix}-bundle.zip.info` (used by native platforms)
 2. `{prefix}-bundle.json.info` (used by electron)
+
+Non-bundle sidecar files such as `<platform>.diff-manifest.json.info` are ignored.
+
+### Missing Diff Bundle Compatibility
+
+For each platform that has a full bundle (`<platform>-bundle.zip`) in `bundle-dir` without a matching `<platform>-diff-bundle.zip`, the action emits a single `core.warning` for that platform, uploads the full bundle as usual, and exits successfully. Platforms not present in `bundle-dir` are not warned about. When a diff bundle **is** present, it is uploaded and validated strictly — corrupted ZIPs, SHA256/metadata mismatches, upload failures, or invalid diff responses are never swallowed and fail the action.
 
 ### `.info` File Format
 
@@ -128,6 +148,8 @@ Content-Type: multipart/form-data
 file:        (binary ZIP)
 appVersion:  "6.1.0"
 platform:    "android"
+bundleType:  "full" | "diff"
+isDiff:      "false" | "true"
 commitHash:  "abc123..."
 branch:      "feat/update"
 prTitle:     "Add new features"
@@ -135,12 +157,30 @@ prTitle:     "Add new features"
 
 ### Expected Server Response
 
-The server must return JSON containing at least:
+The server wraps responses in `{ "code": 0, "data": { ... } }`:
+
+- **Full bundle (`bundleType: "full"`, `isDiff: "false"`)**:
 
 ```json
 {
   "bundleVersion": "42",
-  "downloadUrl": "https://..."
+  "platform": "android",
+  "downloadUrl": "https://...",
+  "sha256": "506d55db...",
+  "fileSize": 5242880
+}
+```
+
+- **Diff bundle (`bundleType: "diff"`, `isDiff: "true"`)**:
+
+```json
+{
+  "bundleVersion": "42",
+  "platform": "android",
+  "isDiff": true,
+  "diffDownloadUrl": "https://...",
+  "diffSha256": "91af4201...",
+  "diffFileSize": 512000
 }
 ```
 
@@ -176,9 +216,9 @@ A single bundle's `.info` parse failure or SHA256 mismatch will skip that bundle
 
 If you're implementing the server-side endpoint:
 
-- [ ] Accept `POST /v1/app-update/bundles/upload` with `multipart/form-data`
+- [ ] Accept `POST /utility/v1/app-update/bundles/upload` with `multipart/form-data`
 - [ ] Validate HMAC signature: `HMAC-SHA256("${X-Bundle-Timestamp}:${sha256_of_uploaded_file}", secret)`
-- [ ] Accept form fields: `file`, `appVersion`, `platform`, `commitHash` (optional), `branch` (optional), `prTitle` (optional)
-- [ ] Return JSON with `bundleVersion` and `downloadUrl` on success
+- [ ] Accept form fields: `file`, `appVersion`, `platform`, `bundleType` (`full` | `diff`), `isDiff` (`false` | `true`), `commitHash` (optional), `branch` (optional), `prTitle` (optional)
+- [ ] Return JSON with `bundleVersion` and `downloadUrl` for full bundles, or `bundleVersion`, `isDiff: true`, `diffDownloadUrl`, and `diffSha256` for diff bundles
 - [ ] Return 4xx for client errors (bad request, validation failure)
 - [ ] Return 5xx for retriable server errors

@@ -3,7 +3,12 @@ const assert = require('node:assert/strict');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
-const { scanBundleDir, parseInfoFile, validateZipMagic } = require('../src/index.js');
+const {
+  scanBundleDir,
+  findPlatformsMissingDiff,
+  parseInfoFile,
+  validateZipMagic,
+} = require('../src/index.js');
 
 describe('test fixtures', () => {
   const nativeDir = path.join(__dirname, 'fixtures/native-bundles');
@@ -122,6 +127,35 @@ describe('scanBundleDir', () => {
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('findPlatformsMissingDiff', () => {
+  it('returns only platforms that have a full bundle without a corresponding diff bundle', () => {
+    assert.deepEqual(
+      findPlatformsMissingDiff([
+        { platform: 'ios', bundleType: 'full' },
+        { platform: 'android', bundleType: 'full' },
+      ]),
+      ['android', 'ios']
+    );
+
+    assert.deepEqual(
+      findPlatformsMissingDiff([
+        { platform: 'ios', bundleType: 'full' },
+        { platform: 'ios', bundleType: 'diff' },
+        { platform: 'android', bundleType: 'full' },
+      ]),
+      ['android']
+    );
+
+    assert.deepEqual(
+      findPlatformsMissingDiff([
+        { platform: 'electron', bundleType: 'full' },
+        { platform: 'electron', bundleType: 'diff' },
+      ]),
+      []
+    );
   });
 });
 
