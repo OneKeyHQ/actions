@@ -226,7 +226,7 @@ describe('validateUploadResponse', () => {
           platform: 'ios',
           downloadUrl: 'https://cdn.example.com/ios.zip?token=secret-sig',
           sha256: hash,
-          fileSize: 128,
+          fileSize: '128',
         },
       },
       meta: { platform: 'ios', bundleType: 'full', isDiff: false },
@@ -282,7 +282,7 @@ describe('validateUploadResponse', () => {
           isDiff: true,
           diffDownloadUrl: 'https://cdn.example.com/android-diff.zip?sig=secret',
           diffSha256: hash,
-          diffFileSize: 64,
+          diffFileSize: '64',
         },
       },
       meta: { platform: 'android', bundleType: 'diff', isDiff: true },
@@ -390,7 +390,7 @@ describe('action end-to-end logging and diff/full handling', () => {
     return { fileName, sha, size: buf.length };
   }
 
-  async function runActionWithMockServer(setupFiles, { failDiff = false, entry = 'src/index.js' } = {}) {
+  async function runActionWithMockServer(setupFiles, { failDiff = false, entry = 'src/index.js', omitField } = {}) {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-e2e-'));
     const secret = 'test-hmac-secret';
     const received = [];
@@ -425,35 +425,24 @@ describe('action end-to-end logging and diff/full handling', () => {
           return;
         }
 
-        res.writeHead(200, { 'content-type': 'application/json' });
-        if (bundleType === 'diff') {
-          res.end(
-            JSON.stringify({
-              code: 0,
-              data: {
-                bundleVersion: 99,
-                platform,
-                isDiff: true,
-                diffDownloadUrl: `https://signed.example.com/${platform}-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF_${platform}`,
-                diffSha256: sha,
-                diffFileSize: buf.length,
-              },
-            })
-          );
-        } else {
-          res.end(
-            JSON.stringify({
-              code: 0,
-              data: {
-                bundleVersion: 99,
-                platform,
-                downloadUrl: `https://signed.example.com/${platform}.zip?X-Tos-Signature=SECRET_TOKEN_FULL_${platform}`,
-                sha256: sha,
-                fileSize: buf.length,
-              },
-            })
-          );
-        }
+        const data = bundleType === 'diff'
+          ? {
+              bundleVersion: 99,
+              platform,
+              isDiff: true,
+              diffDownloadUrl: `https://signed.example.com/${platform}-diff.zip?X-Tos-Signature=SECRET_TOKEN_DIFF_${platform}`,
+              diffSha256: sha,
+              diffFileSize: buf.length,
+            }
+          : {
+              bundleVersion: 99,
+              platform,
+              downloadUrl: `https://signed.example.com/${platform}.zip?X-Tos-Signature=SECRET_TOKEN_FULL_${platform}`,
+              sha256: sha,
+              fileSize: buf.length,
+            };
+        if (omitField) delete data[omitField];
+        reply(res, { status: 200, body: { code: 0, data } });
       } catch (err) {
         res.writeHead(400, { 'content-type': 'application/json' });
         res.end(JSON.stringify({ code: 400, message: err.message }));
@@ -521,6 +510,24 @@ describe('action end-to-end logging and diff/full handling', () => {
     assert.equal(run.results[1].diffSha256, run.fixtures.diff.sha);
     assert.equal(run.stdout.includes('SECRET_TOKEN_'), false);
   });
+
+  for (const [bundleType, fields] of [
+    ['full', ['platform', 'sha256', 'fileSize']],
+    ['diff', ['platform', 'diffSha256', 'diffFileSize']],
+  ]) {
+    for (const omitField of fields) {
+      it(`dist rejects a ${bundleType} receipt missing ${omitField} without publishing a result`, async () => {
+        const run = await runActionWithMockServer(
+          (dir) => writeBundleFixture(dir, 'ios', bundleType === 'diff', [0x50, 0x4b, 0x03, 0x04, 0x01]),
+          { entry: 'dist/index.js', omitField }
+        );
+        assert.equal(run.status, 1);
+        assert.deepEqual(run.results, []);
+        assert.match(run.stdout, new RegExp(omitField, 'i'));
+        assert.equal(run.stdout.includes('SECRET_TOKEN_'), false);
+      });
+    }
+  }
 
   it('full-only: emits one warning per built platform without diff, skips unbuilt platforms, preserves legacy full output, and exits 0', async () => {
     const run = await runActionWithMockServer((tmpDir) => ({

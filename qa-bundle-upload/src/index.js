@@ -307,7 +307,7 @@ function validateUploadResponse({ responseBody, meta, computedHash, fileSize }) 
     throw new Error(`Server response missing required fields: ${sanitizeResponseForError(responseBody)}`);
   }
 
-  if (result.platform !== undefined && result.platform !== meta.platform) {
+  if (result.platform !== meta.platform) {
     throw new Error(
       `Server response platform mismatch: expected "${meta.platform}", got "${String(result.platform)}"`
     );
@@ -332,20 +332,20 @@ function validateUploadResponse({ responseBody, meta, computedHash, fileSize }) 
         `Diff upload response sha256 mismatch: expected ${normalizedHash}, got ${result.diffSha256}`
       );
     }
-    if (result.diffFileSize !== undefined && Number(result.diffFileSize) !== fileSize) {
+    if (result.diffFileSize !== fileSize && result.diffFileSize !== String(fileSize)) {
       throw new Error(
-        `Diff upload response fileSize mismatch: expected ${fileSize}, got ${String(result.diffFileSize)}`
+        `Diff upload response diffFileSize mismatch: expected ${fileSize}, got ${String(result.diffFileSize)}`
       );
     }
 
     return {
-      platform: meta.platform,
+      platform: result.platform,
       bundleType: 'diff',
       isDiff: true,
       bundleVersion: String(result.bundleVersion),
       diffDownloadUrl: result.diffDownloadUrl,
       diffSha256: result.diffSha256,
-      diffFileSize: String(result.diffFileSize ?? fileSize),
+      diffFileSize: String(result.diffFileSize),
     };
   }
 
@@ -358,19 +358,19 @@ function validateUploadResponse({ responseBody, meta, computedHash, fileSize }) 
     if (typeof result.downloadUrl !== 'string' || !result.downloadUrl) {
       throw new Error(`Full upload response missing downloadUrl: ${sanitizeResponseForError(responseBody)}`);
     }
-    if (result.sha256 !== undefined && String(result.sha256).toLowerCase() !== normalizedHash) {
+    if (typeof result.sha256 !== 'string' || result.sha256.toLowerCase() !== normalizedHash) {
       throw new Error(`Full upload response sha256 mismatch: expected ${normalizedHash}, got ${String(result.sha256)}`);
     }
-    if (result.fileSize !== undefined && Number(result.fileSize) !== fileSize) {
+    if (result.fileSize !== fileSize && result.fileSize !== String(fileSize)) {
       throw new Error(`Full upload response fileSize mismatch: expected ${fileSize}, got ${String(result.fileSize)}`);
     }
 
     return {
-      platform: meta.platform,
+      platform: result.platform,
       bundleVersion: String(result.bundleVersion),
       downloadUrl: result.downloadUrl,
-      sha256: result.sha256 || normalizedHash,
-      fileSize: String(result.fileSize ?? fileSize),
+      sha256: result.sha256,
+      fileSize: String(result.fileSize),
     };
   }
 

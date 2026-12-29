@@ -196,6 +196,12 @@ The server wraps responses in `{ "code": 0, "data": { ... } }`:
 }
 ```
 
+The server must return the platform, SHA-256 and byte count for each upload.
+The action checks those fields against the uploaded ZIP and accepts byte counts
+as numbers or decimal strings. Missing or mismatched fields fail the action
+and exclude that receipt from `results`. Check the server before retrying,
+since the file may already have been stored.
+
 ### Retry Behavior
 
 The utility server wraps every application error in an HTTP 200 body (`{ code, message }`), so non-2xx statuses come from the edge (Cloudflare / gateway) in front of it.
